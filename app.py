@@ -1,7 +1,8 @@
 """
 Cono PREDICTIVO a 3 anios  —  app Streamlit (medida fisica P).
-Histórico + cono, una gráfica por parámetro, todas las trayectorias, filtro de
-precio y laboratorio de sensibilidad con explicación económica.
+Deriva = retorno total esperado mu = r + beta_adj·ERP, con beta encogida (Blume)
+y ERP implicita forward. Histórico + cono, una gráfica por parámetro, trayectorias,
+filtro de precio y laboratorio de sensibilidad.
 
 Ejecutar:
     pip install -r requirements.txt
@@ -16,20 +17,21 @@ from scipy import stats
 
 from cono_riesgo_3y import (
     analizar, simular_cono_params, validar_centro, fan, resumen,
-    tasa_libre_riesgo_usd,
+    tasa_libre_riesgo_usd, erp_implicita,
 )
 
 st.set_page_config(page_title="Cono predictivo 3Y", layout="wide")
 st.title("Cono predictivo a 3 años")
-st.caption("Merton en medida física · el centro del cono es el RETORNO TOTAL ESPERADO "
-           "μ = r + β·ERP (supuesto, no calibrado); la anchura la ponen la volatilidad y "
-           "los saltos. Es una distribución predictiva CONDICIONAL a la ERP que elijas.")
+st.caption("Merton en medida física · centro = retorno total esperado μ = r + β·ERP "
+           "(β encogida Blume, ERP implícita forward); la anchura la ponen σ y los saltos. "
+           "Distribución predictiva CONDICIONAL a la ERP.")
 
 
 # --------------------------------------------------------------------------- #
 @st.cache_data(show_spinner=True)
-def _analisis(ticker, sigma_mode, ventana, ewma):
-    return analizar(ticker, sigma_mode=sigma_mode, ventana_anios=ventana, ewma_lambda=ewma)
+def _analisis(ticker, sigma_mode, ventana, ewma, beta_metodo):
+    return analizar(ticker, sigma_mode=sigma_mode, ventana_anios=ventana,
+                    ewma_lambda=ewma, beta_metodo=beta_metodo)
 
 @st.cache_data(show_spinner=False)
 def _rate_usd(H):
@@ -55,10 +57,10 @@ with st.sidebar:
                            help="AAPL, MSFT, SAN.MC, BP.L, 7203.T …").strip().upper()
     H = st.slider("Horizonte (años)", 1.0, 5.0, 3.0, 0.5)
     hist_anios = st.slider("Histórico a mostrar (años)", 1.0, 15.0, 5.0, 1.0)
-    st.subheader("Localización — SUPUESTO")
-    erp = st.slider("ERP — prima de riesgo de la renta variable", 0.00, 0.10, 0.05, 0.005,
-                    help="El parámetro que DOMINA el cono a 3 años. No se calibra de los "
-                         "datos (inestimable): se supone. μ = r + β·ERP.")
+    st.subheader("Beta (CAPM)")
+    beta_metodo = st.radio("Encogimiento de β", ["blume", "vasicek"], index=0,
+                           help="Blume (0.67β+0.33) corrige la deriva out-of-sample de β. "
+                                "Vasicek infra-encoge con SE in-sample pequeño.")
     st.subheader("Volatilidad de difusión")
     sigma_mode = st.radio("Recencia de σ", ["ventana", "ewma", "completa"], index=0)
     ventana = st.slider("Ventana (años)", 2.0, 15.0, 7.0, 1.0, disabled=(sigma_mode != "ventana"))
@@ -72,28 +74,40 @@ with st.sidebar:
 if run or "bundle" in st.session_state:
     if run:
         try:
-            st.session_state["bundle"] = _analisis(ticker, sigma_mode, ventana, ewma)
+            st.session_state["bundle"] = _analisis(ticker, sigma_mode, ventana, ewma, beta_metodo)
         except Exception as e:
             st.error(f"No se pudo calibrar: {e}")
             st.stop()
     b = st.session_state["bundle"]; c = b.calib
     N = int(H * 252)
 
+    # --- r (tasa libre de riesgo) ------------------------------------------ #
     r_usd = _rate_usd(H)
+    cR1, cR2 = st.columns(2)
     if c.divisa == "USD":
-        r = st.number_input("r (tasa libre de riesgo)", value=round(r_usd, 4), step=0.0025, format="%.4f")
+        r = cR1.number_input("r (tasa libre de riesgo)", value=round(r_usd, 4), step=0.0025, format="%.4f")
     else:
-        st.warning(f"Divisa del activo: **{c.divisa}**. Tasa autorrellenada USD ({r_usd:.2%}); "
-                   f"ajústala a la tasa libre de riesgo en {c.divisa}.")
-        r = st.number_input(f"r en {c.divisa}", value=round(r_usd, 4), step=0.0025, format="%.4f")
+        cR1.warning(f"Divisa **{c.divisa}**: tasa autorrellenada USD ({r_usd:.2%}); ajústala al rf en {c.divisa}.")
+        r = cR1.number_input(f"r en {c.divisa}", value=round(r_usd, 4), step=0.0025, format="%.4f")
 
-    # --- deriva física: CENTRO = retorno total esperado -------------------- #
-    mu = r + c.beta * erp
+    # --- ERP implícita (inputs de índice editables) ------------------------ #
+    with cR2.expander("ERP implícita — inputs del índice (refrescar periódicamente)"):
+        payout = st.number_input("Payout yield del índice (div+recompras)", value=0.035,
+                                 step=0.0025, format="%.4f",
+                                 help="S&P≈3,5%. Fuente: SPDJI buybacks+dividends / spearn.xls (Damodaran).")
+        growth5 = st.number_input("Crecimiento esperado 5a (beneficios)", value=0.09,
+                                  step=0.005, format="%.3f", help="Consenso bottom-up a 5 años.")
+    erp_impl = erp_implicita(payout, growth5, r)
+    erp = cR2.number_input("ERP usada (default = implícita)", value=round(erp_impl, 4),
+                           step=0.0025, format="%.4f",
+                           help="Ancla forward, market-neutral. Override solo con criterio explícito.")
+
+    # --- deriva física ----------------------------------------------------- #
+    mu = r + c.beta_adj * erp
     bse = "n/d" if np.isnan(c.beta_se) else f"{c.beta_se:.2f}"
-    st.info(f"β = **{c.beta:.2f}** (± {bse}, vs {c.indice}, estimada) · "
-            f"ERP = **{erp:.1%}** (supuesto) · "
-            f"**μ esperado = r + β·ERP = {mu:.2%}/año** → E[S_T] = S₀·e^(μT). "
-            f"Sin restar dividendo: la serie ajustada ya es de retorno total.")
+    st.info(f"β: **{c.beta_raw:.2f}** (raw, ±{bse}) → **{c.beta_adj:.2f}** ({c.beta_metodo}, vs {c.indice}) · "
+            f"ERP implícita = **{erp_impl:.2%}** (usada {erp:.2%}) · rf = {r:.2%} · "
+            f"**μ = r + β·ERP = {mu:.2%}/año** → E[S_T] = S₀·e^(μT). Retorno total (sin restar dividendo).")
 
     S = _sim(c.S0, c.sigma, c.lam, c.mu_J, c.sigma_J, mu, H, int(n_paths), int(seed))
     res = resumen(S, c, mu, H); mart = validar_centro(S, c, mu, H)
@@ -119,10 +133,9 @@ if run or "bundle" in st.session_state:
     st.plotly_chart(fig1, use_container_width=True)
     st.markdown(
         f"**Cómo leerla.** Línea negra = precio real (ajustado); a la derecha de la línea de puntos "
-        f"(hoy, {c.fecha_fin}) empieza la simulación. Banda clara = 90% de escenarios, oscura = 50% central. "
-        "La media crece al **retorno total esperado μ = r + β·ERP**; la mediana queda por debajo porque la "
-        "asimetría lognormal y los saltos (μ_J<0) desplazan la masa. Es una distribución predictiva, no un "
-        "cono de valor justo: su centro depende por completo de la ERP que supongas.")
+        f"(hoy, {c.fecha_fin}) empieza la simulación. La media crece al retorno total esperado μ; la mediana "
+        "queda por debajo por la asimetría lognormal y los saltos (μ_J<0). Es predictivo: el centro depende por "
+        "completo de la ERP.")
 
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("S₀", f"{c.S0:,.2f}")
@@ -131,26 +144,22 @@ if run or "bundle" in st.session_state:
     k4.metric("σ difusión (anual)", f"{c.sigma:.1%}")
 
     # ===================================================================== #
-    # 1b · SENSIBILIDAD A LA ERP  (la incertidumbre que domina, visible)
-    # ===================================================================== #
     st.subheader("1b · Sensibilidad a la ERP — el centro es un supuesto")
-    figS = go.Figure()
-    med_por_erp = {}
-    for e, col in [(0.03, "seagreen"), (0.05, "navy"), (0.07, "firebrick")]:
-        mu_e = r + c.beta * e
+    figS = go.Figure(); med = {}
+    anchor = [max(0.0, erp - 0.02), erp, erp + 0.02]
+    for e, col in zip(anchor, ["seagreen", "navy", "firebrick"]):
+        mu_e = r + c.beta_adj * e
         Se = _sim(c.S0, c.sigma, c.lam, c.mu_J, c.sigma_J, mu_e, H, 5000, int(seed))
-        _, qe = fan(Se, H)
-        med_por_erp[e] = qe[50][-1]
+        _, qe = fan(Se, H); med[e] = qe[50][-1]
         figS.add_trace(go.Scatter(x=fut, y=qe[50], line=dict(color=col, width=2),
-                                  name=f"ERP {e:.0%} (μ={mu_e:.1%})"))
+                                  name=f"ERP {e:.1%} (μ={mu_e:.1%})"))
     figS.update_layout(height=320, yaxis_title=f"mediana ({c.divisa})", margin=dict(t=20),
                        legend=dict(orientation="h", y=1.02))
     st.plotly_chart(figS, use_container_width=True)
-    spread = (med_por_erp[0.07] / med_por_erp[0.03] - 1) * 100
-    st.markdown(
-        f"**Qué muestra.** La misma forma calibrada, centrada en tres ERP distintas. A {H:.0f} años, pasar de "
-        f"3% a 7% mueve la mediana terminal **{spread:+.0f}%** — más que casi toda la estructura de saltos que "
-        "calibras. Mostrar un único cono escondería que el resultado cuelga de un número que no se mide: se elige.")
+    spread = (med[anchor[2]] / med[anchor[0]] - 1) * 100
+    st.markdown(f"**Qué muestra.** La forma calibrada, centrada en ERP ±2pp alrededor de la implícita. A {H:.0f} "
+                f"años, ese rango mueve la mediana terminal **{spread:+.0f}%**. Ahí vive la incertidumbre real; "
+                "lee el rango, no la mediana de un único ERP.")
 
     st.divider(); st.header("Cada parámetro, en una gráfica")
 
@@ -162,8 +171,8 @@ if run or "bundle" in st.session_state:
     fig2.add_hline(y=c.sigma, line=dict(color="crimson", dash="dash"), annotation_text=f"σ usada = {c.sigma:.1%} ({c.sigma_mode})")
     fig2.update_layout(height=300, yaxis_title="vol anual", margin=dict(t=20), legend=dict(orientation="h", y=1.02))
     st.plotly_chart(fig2, use_container_width=True)
-    st.markdown("**Qué muestra.** Vol realizada móvil (63 sesiones) en toda la historia; la línea roja es la σ de la "
-                "simulación según la recencia elegida. Si la roja está por encima del nivel reciente, metes vol de regímenes viejos.")
+    st.markdown("**Qué muestra.** Vol realizada móvil (63 sesiones); la línea roja es la σ usada según la recencia. "
+                "Si la roja está por encima del nivel reciente, metes vol de regímenes viejos.")
 
     # 3 y 4 · saltos
     cL, cR = st.columns(2)
@@ -176,8 +185,8 @@ if run or "bundle" in st.session_state:
         fig3.add_trace(go.Scattergl(x=fj, y=b.jump_sizes, mode="markers", marker=dict(color="crimson", size=5), name="saltos"))
         fig3.update_layout(height=300, yaxis_title="retorno log diario", margin=dict(t=20), legend=dict(orientation="h", y=1.02))
         st.plotly_chart(fig3, use_container_width=True)
-        st.markdown(f"**Qué muestra.** Cada punto, un retorno diario; en rojo los **saltos** (umbral 4σ robustas): "
-                    f"{len(b.jump_sizes)} en {c.n_obs} sesiones → **λ = {c.lam:.1f}/año**. Se agrupan en crisis.")
+        st.markdown(f"**Qué muestra.** En rojo los **saltos** (umbral 4σ robustas): {len(b.jump_sizes)} en "
+                    f"{c.n_obs} sesiones → **λ = {c.lam:.1f}/año**.")
     with cR:
         st.subheader("4 · Saltos — tamaño (μ_J, σ_J)")
         fig4 = go.Figure()
@@ -186,8 +195,7 @@ if run or "bundle" in st.session_state:
         fig4.add_trace(go.Scatter(x=xs, y=stats.norm.pdf(xs, c.mu_J, c.sigma_J), line=dict(color="navy"), name="N(μ_J,σ_J)"))
         fig4.update_layout(height=300, xaxis_title="tamaño del salto (log)", margin=dict(t=20), legend=dict(orientation="h", y=1.02))
         st.plotly_chart(fig4, use_container_width=True)
-        st.markdown(f"**Qué muestra.** Tamaños de salto vs la normal ajustada. **μ_J = {c.mu_J:.3f}** (negativo = sorpresas "
-                    f"a la baja) y **σ_J = {c.sigma_J:.3f}** (su dispersión).")
+        st.markdown(f"**Qué muestra.** **μ_J = {c.mu_J:.3f}** (negativo = sorpresas a la baja), **σ_J = {c.sigma_J:.3f}**.")
 
     # 5 · distribucion diaria
     st.subheader("5 · Distribución diaria vs normal")
@@ -200,8 +208,8 @@ if run or "bundle" in st.session_state:
     fig5.update_layout(height=320, xaxis_range=[lo, hi], xaxis_title="retorno log diario", yaxis_title="densidad",
                        margin=dict(t=20), legend=dict(orientation="h", y=1.02))
     st.plotly_chart(fig5, use_container_width=True)
-    st.markdown(f"**Qué muestra.** Pico más alto y **colas más gruesas** que la normal: es el componente de saltos "
-                f"(**{c.frac_var_salto:.0%} de la varianza**). Un gaussiano puro subestimaría los extremos.")
+    st.markdown(f"**Qué muestra.** Colas más gruesas que la normal: el componente de saltos (**{c.frac_var_salto:.0%} "
+                f"de la varianza**). Un gaussiano puro subestimaría los extremos.")
 
     # 6 y 7 · reversion
     cL2, cR2 = st.columns(2)
@@ -212,7 +220,7 @@ if run or "bundle" in st.session_state:
         fig6.add_hline(y=1.0, line=dict(color="grey", dash="dash"), annotation_text="paseo aleatorio")
         fig6.update_layout(height=300, xaxis_title="horizonte q (días)", yaxis_title="VR(q)", margin=dict(t=20), legend=dict(orientation="h", y=1.02))
         st.plotly_chart(fig6, use_container_width=True)
-        st.markdown("**Qué muestra.** VR≈1 paseo aleatorio, <1 reversión, >1 momento. Pegada a 1 → **no hay reversión del nivel** que explotar.")
+        st.markdown("**Qué muestra.** VR≈1 paseo aleatorio, <1 reversión, >1 momento. Pegada a 1 → sin reversión del nivel.")
     with cR2:
         st.subheader("7 · Desviación de la tendencia")
         iu, uu = _sub(b.U); fu = pd.to_datetime(b.fechas_U)[iu]
@@ -221,8 +229,8 @@ if run or "bundle" in st.session_state:
         fig7.add_hline(y=0.0, line=dict(color="grey", dash="dash"))
         fig7.update_layout(height=300, yaxis_title="desviación (log)", margin=dict(t=20), legend=dict(orientation="h", y=1.02))
         st.plotly_chart(fig7, use_container_width=True)
-        st.markdown(f"**Qué muestra.** Deambula años sin cruzar cero (**vida media {c.vida_media_anios:.1f}a**, ADF p={c.adf_pvalue:.2f}) "
-                    "> horizonte → reversión irrelevante a 3a. Justifica la ausencia de O-U en el nivel.")
+        st.markdown(f"**Qué muestra.** Deambula años sin cruzar cero (vida media {c.vida_media_anios:.1f}a, "
+                    f"ADF p={c.adf_pvalue:.2f}) > horizonte → justifica la ausencia de O-U en el nivel.")
 
     # 8 · terminal
     st.subheader(f"8 · Distribución del precio a {H:.0f} años")
@@ -234,14 +242,12 @@ if run or "bundle" in st.session_state:
         fig8.add_vline(x=val, line=dict(color=col, dash="dash"), annotation_text=lab)
     fig8.update_layout(height=320, xaxis_title=f"precio a {H:.0f}a ({c.divisa})", yaxis_title="densidad", margin=dict(t=20))
     st.plotly_chart(fig8, use_container_width=True)
-    st.markdown("**Qué muestra.** Distribución completa a horizonte. La cola derecha (lognormal) arrastra la media sobre la mediana; "
-                "P5–P95 es tu rango; la línea roja es la media teórica S₀·e^(μT) (= retorno total esperado supuesto).")
+    st.markdown("**Qué muestra.** La cola derecha lognormal arrastra la media sobre la mediana; P5–P95 es tu rango; "
+                "la línea roja es S₀·e^(μT) (retorno total esperado supuesto).")
 
     st.divider(); st.header("Explorar las simulaciones")
 
-    # ===================================================================== #
     # 9 · todas las trayectorias
-    # ===================================================================== #
     st.subheader("9 · Todas las trayectorias a futuro")
     n_show = st.slider("Trayectorias a mostrar", 100, min(2000, int(n_paths)), min(1000, int(n_paths)), 100)
     rng_disp = np.random.default_rng(1)
@@ -261,13 +267,10 @@ if run or "bundle" in st.session_state:
     fig9.add_trace(go.Scatter(x=fut, y=q[95], line=dict(color="grey", width=1, dash="dot"), name="P95"))
     fig9.update_layout(height=480, yaxis_title=f"precio ({c.divisa})", margin=dict(t=20), legend=dict(orientation="h", y=1.02))
     st.plotly_chart(fig9, use_container_width=True)
-    st.markdown("**Qué muestra.** Cada hilo es un futuro posible generado por el modelo. El ojo no puede seguir miles de líneas: "
-                "la nube sirve para la intuición (dispersión, trayectorias que se disparan o colapsan), pero la lectura rigurosa "
-                "son los **percentiles** (mediana y P5/P95 superpuestos). Sirven lo mismo que el cono, solo que aquí ves el detalle.")
+    st.markdown("**Qué muestra.** Cada hilo es un futuro posible. La lectura rigurosa son los **percentiles** "
+                "(mediana y P5/P95 superpuestos), no las líneas individuales.")
 
-    # ===================================================================== #
     # 10 · filtro de precio
-    # ===================================================================== #
     st.subheader("10 · Filtro de precio — probabilidades a una fecha")
     cfa, cfb = st.columns([1, 1])
     with cfa:
@@ -289,43 +292,33 @@ if run or "bundle" in st.session_state:
     figf.add_vline(x=X, line=dict(color="crimson", width=2), annotation_text=f"{X:g}")
     figf.update_layout(height=320, xaxis_title=f"precio a {hz:.2f}a ({c.divisa})", yaxis_title="densidad", margin=dict(t=20))
     st.plotly_chart(figf, use_container_width=True)
-    st.markdown("**Cómo usarla.** Mueve la **fecha** y el **nivel de precio**: la app te da la probabilidad de que el precio "
-                "esté por debajo o por encima de ese nivel en esa fecha, según las simulaciones. Recuerda: estas probabilidades "
-                "heredan el supuesto de ERP del cono principal.")
+    st.markdown("**Cómo usarla.** Probabilidad de que el precio esté por debajo/encima de un nivel en una fecha. "
+                "Heredan el supuesto de ERP del cono principal.")
 
-    # ===================================================================== #
-    # 11 · laboratorio de sensibilidad + explicacion economica
-    # ===================================================================== #
+    # 11 · laboratorio
     st.divider(); st.header("11 · Laboratorio: qué significa cada parámetro y cómo mueve el precio")
-    st.caption("Mueve un parámetro y compara el cono resultante (línea) con el calibrado (banda gris). "
-               "Cada valor lleva su lectura económica.")
+    st.caption("Mueve un parámetro y compara el cono resultante (línea) con el calibrado (banda gris).")
 
     lab_paths = 5000
     cPa, cPb = st.columns(2)
     with cPa:
         sig_o = st.slider("σ — volatilidad de difusión", 0.05, 1.0, float(round(c.sigma, 3)), 0.01)
-        st.caption("**Económico:** incertidumbre ordinaria del mercado (el ruido continuo). "
-                   "↑σ ensancha el cono (más riesgo) y **baja la mediana**: el término −½σ² es el lastre de la "
-                   "volatilidad sobre el crecimiento compuesto. La media se mantiene en e^(μT); lo que cae es el escenario típico.")
+        st.caption("**Económico:** incertidumbre ordinaria. ↑σ ensancha el cono y **baja la mediana** "
+                   "(lastre −½σ²); la media se mantiene en e^(μT).")
         lam_o = st.slider("λ — saltos por año", 0.0, 30.0, float(round(c.lam, 1)), 0.5)
-        st.caption("**Económico:** frecuencia de shocks (noticias, resultados, crisis). "
-                   "↑λ engorda las colas; con μ_J negativo, más saltos **arrastran la mediana a la baja** "
-                   "(compensador −λk̄) y aumentan la probabilidad de caídas bruscas.")
+        st.caption("**Económico:** frecuencia de shocks. ↑λ engorda colas; con μ_J<0 arrastra la mediana a la baja.")
         erp_o = st.slider("ERP — prima de riesgo (mueve el CENTRO)", 0.0, 0.12, float(round(erp, 4)), 0.0025)
-        st.caption("**Económico:** el parámetro DOMINANTE a 3 años y el único no calibrado. "
-                   "μ = r + β·ERP **sube o baja todo el cono**. No es una vista sobre esta acción concreta: es la "
-                   "prima que el mercado paga por el riesgo de renta variable, escalada por la β del nombre.")
+        st.caption("**Económico:** el parámetro DOMINANTE a 3a y el único no calibrado. μ = r + β·ERP sube/baja "
+                   "todo el cono. No es vista sobre la acción: es la prima del mercado × β encogida.")
     with cPb:
         muJ_o = st.slider("μ_J — tamaño medio del salto", -0.10, 0.10, float(round(c.mu_J, 4)), 0.005)
-        st.caption("**Económico:** dirección típica de las sorpresas. Negativo = sesgo bajista (crash risk, normal en equity). "
-                   "↓μ_J acentúa la **asimetría negativa**: cola izquierda más gruesa, mediana más baja.")
+        st.caption("**Económico:** dirección de las sorpresas. Negativo = sesgo bajista; ↓μ_J acentúa la asimetría.")
         sigJ_o = st.slider("σ_J — dispersión del salto", 0.0, 0.30, float(round(c.sigma_J, 3)), 0.005)
-        st.caption("**Económico:** cuán grandes e impredecibles son los shocks. ↑σ_J engorda **ambas colas** "
-                   "y sube la curtosis: más peso a los eventos extremos en los dos sentidos.")
-        st.caption("— Reinicia moviendo los deslizadores a los valores calibrados "
-                   f"(σ={c.sigma:.3f}, λ={c.lam:.1f}, μ_J={c.mu_J:.4f}, σ_J={c.sigma_J:.3f}, ERP={erp:.3f}).")
+        st.caption("**Económico:** tamaño/impredecibilidad de shocks. ↑σ_J engorda ambas colas y sube la curtosis.")
+        st.caption(f"— Valores calibrados: σ={c.sigma:.3f}, λ={c.lam:.1f}, μ_J={c.mu_J:.4f}, "
+                   f"σ_J={c.sigma_J:.3f}, ERP={erp:.3f}.")
 
-    mu_o = r + c.beta * erp_o
+    mu_o = r + c.beta_adj * erp_o
     S2 = _sim(c.S0, sig_o, lam_o, muJ_o, sigJ_o, mu_o, H, lab_paths, int(seed))
     _, q2 = fan(S2, H)
     figL = go.Figure()
@@ -345,18 +338,19 @@ if run or "bundle" in st.session_state:
 
     with st.expander("Validación y calibración (detalle)"):
         st.dataframe(pd.DataFrame({
-            "parámetro": ["histórico", "divisa", "β (vs índice)", "σ (modo)", "λ saltos/año", "μ_J", "σ_J",
-                          "varianza de salto", "tendencia log anual", "ADF p", "VR(252)", "vida media",
-                          "μ esperado (r+β·ERP)", "centro E[S_T]/S₀ vs e^{μT}"],
-            "valor": [f"{c.fecha_ini} → {c.fecha_fin} ({c.n_obs})", c.divisa, f"{c.beta:.2f} ({c.indice})",
+            "parámetro": ["histórico", "divisa", "β raw → adj", "σ (modo)", "λ saltos/año", "μ_J", "σ_J",
+                          "varianza de salto", "ADF p", "VR(252)", "vida media",
+                          "rf", "ERP implícita", "μ (r+β·ERP)", "centro E[S_T]/S₀ vs e^{μT}"],
+            "valor": [f"{c.fecha_ini} → {c.fecha_fin} ({c.n_obs})", c.divisa,
+                      f"{c.beta_raw:.2f} → {c.beta_adj:.2f} ({c.beta_metodo}, {c.indice})",
                       f"{c.sigma:.1%} ({c.sigma_mode})", f"{c.lam:.1f}", f"{c.mu_J:.4f}", f"{c.sigma_J:.4f}",
-                      f"{c.frac_var_salto:.0%}", f"{c.b_trend_anual:.3f}", f"{c.adf_pvalue:.3f}", f"{c.vr_252:.2f}",
-                      f"{c.vida_media_anios:.1f} a", f"{mu:.2%}",
+                      f"{c.frac_var_salto:.0%}", f"{c.adf_pvalue:.3f}", f"{c.vr_252:.2f}", f"{c.vida_media_anios:.1f} a",
+                      f"{r:.2%}", f"{erp_impl:.2%}", f"{mu:.2%}",
                       f"{mart['E[S_T]/S0_emp']:.4f} / {mart['e^{muT}']:.4f} (err {mart['error_rel']:.2%})"],
         }), hide_index=True, use_container_width=True)
 
-    st.caption("⚠️ Distribución predictiva CONDICIONAL al supuesto de ERP. La forma (σ, saltos, β) está calibrada "
-               "y es validable a corto plazo; la localización a 3 años no se valida contra nada — descansa en la ERP. "
-               "El ~80% de la variación del resultado vive en ese único deslizador.")
+    st.caption("⚠️ Distribución predictiva CONDICIONAL a la ERP. Forma (σ, saltos, β) calibrada y validable a "
+               "corto plazo; localización a 3 años no validable — descansa en la ERP. El ~80% de la variación "
+               "del resultado vive en ese anclaje.")
 else:
     st.info("Configura los parámetros y pulsa **Calcular / recalibrar**.")
