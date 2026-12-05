@@ -227,7 +227,7 @@ def analizar(ticker: str, sigma_mode: str = "ventana", ventana_anios: float = 7.
                   float(beta_raw), float(beta_se), float(beta_adj), beta_metodo, indice)
 
     return Bundle(calib, fechas, P, fechas_ret, r, mask_salto,
-                  roll.index, roll.values, qs, vr_vals, fechas_ret, U, r_jmp)
+                  roll.index, roll.values, qs, vr_vals, fechas, U, r_jmp)
 
 
 def calibrar(ticker: str, **kw) -> Calib:
