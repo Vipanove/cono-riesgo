@@ -172,21 +172,29 @@ def calibrar(ticker: str, sigma_mode="ventana", ventana_anios=7.0, ewma_lambda=0
 
 
 # --------------------------------------------------------------------------- #
-def simular_cono(c: Calib, r: float, horizonte_anios: float = 3.0,
-                 n_paths: int = 20000, seed: int = 0):
+def simular_cono_params(S0: float, sigma: float, lam: float, mu_J: float, sigma_J: float,
+                        r: float, horizonte_anios: float = 3.0,
+                        n_paths: int = 20000, seed: int = 0):
+    """Motor Merton risk-neutral con parametros sueltos (para el laboratorio de sensibilidad)."""
     rng = np.random.default_rng(seed)
     N = int(horizonte_anios * TD)
-    kbar = np.exp(c.mu_J + 0.5 * c.sigma_J**2) - 1.0
-    drift = r - 0.5 * c.sigma**2 - c.lam * kbar
-    sd = c.sigma * np.sqrt(DT)
-    p_jump = min(c.lam * DT, 1.0)
-    X = np.empty((n_paths, N + 1)); X[:, 0] = np.log(c.S0)
+    kbar = np.exp(mu_J + 0.5 * sigma_J**2) - 1.0
+    drift = r - 0.5 * sigma**2 - lam * kbar
+    sd = sigma * np.sqrt(DT)
+    p_jump = min(lam * DT, 1.0)
+    X = np.empty((n_paths, N + 1)); X[:, 0] = np.log(S0)
     for k in range(N):
         Z = rng.standard_normal(n_paths)
         B = (rng.random(n_paths) < p_jump).astype(float)
-        Y = c.mu_J + c.sigma_J * rng.standard_normal(n_paths)
+        Y = mu_J + sigma_J * rng.standard_normal(n_paths)
         X[:, k + 1] = X[:, k] + drift * DT + sd * Z + B * Y
     return np.exp(X)
+
+
+def simular_cono(c: Calib, r: float, horizonte_anios: float = 3.0,
+                 n_paths: int = 20000, seed: int = 0):
+    return simular_cono_params(c.S0, c.sigma, c.lam, c.mu_J, c.sigma_J, r,
+                               horizonte_anios, n_paths, seed)
 
 
 def validar_martingala(S, c: Calib, r: float, H: float = 3.0):
